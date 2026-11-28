@@ -1,5 +1,5 @@
 /* expr.cc -- Lower D frontend expressions to GCC trees.
-   Copyright (C) 2015-2024 Free Software Foundation, Inc.
+   Copyright (C) 2015-2026 Free Software Foundation, Inc.
 
 GCC is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -43,54 +43,6 @@ along with GCC; see the file COPYING3.  If not see
 
 #include "d-tree.h"
 
-
-/* Determine if type T is a struct that has a postblit.  */
-
-static bool
-needs_postblit (Type *t)
-{
-  t = t->baseElemOf ();
-
-  if (TypeStruct *ts = t->isTypeStruct ())
-    {
-      if (ts->sym->postblit)
-	return true;
-    }
-
-  return false;
-}
-
-/* Determine if type T is a struct that has a destructor.  */
-
-static bool
-needs_dtor (Type *t)
-{
-  t = t->baseElemOf ();
-
-  if (TypeStruct *ts = t->isTypeStruct ())
-    {
-      if (ts->sym->dtor)
-	return true;
-    }
-
-  return false;
-}
-
-/* Determine if expression E is a suitable lvalue.  */
-
-static bool
-lvalue_p (Expression *e)
-{
-  SliceExp *se = e->isSliceExp ();
-  if (se != NULL && se->e1->isLvalue ())
-    return true;
-
-  CastExp *ce = e->isCastExp ();
-  if (ce != NULL && ce->e1->isLvalue ())
-    return true;
-
-  return (e->op != EXP::slice && e->isLvalue ());
-}
 
 /* Build an expression of code CODE, data type TYPE, and operands ARG0 and
    ARG1.  Perform relevant conversions needed for correct code operations.  */
@@ -295,14 +247,14 @@ public:
 	this->result_ = d_convert (build_ctype (e->type),
 				   build_boolop (code, t1, t2));
       }
-    else if (tb1->isfloating () && tb1->ty != TY::Tvector)
+    else if (dmd::isFloating (tb1) && tb1->ty != TY::Tvector)
       {
 	/* For floating-point values, identity is defined as the bits in the
 	   operands being identical.  */
 	tree t1 = d_save_expr (build_expr (e->e1));
 	tree t2 = d_save_expr (build_expr (e->e2));
 
-	if (!tb1->iscomplex ())
+	if (!dmd::isComplex (tb1))
 	  this->result_ = build_float_identity (code, t1, t2);
 	else
 	  {
@@ -381,100 +333,87 @@ public:
 	/* For static and dynamic arrays, equality is defined as the lengths of
 	   the arrays matching, and all the elements are equal.  */
 	Type *t1elem = tb1->nextOf ()->toBasetype ();
-	Type *t2elem = tb1->nextOf ()->toBasetype ();
 
-	/* Check if comparisons of arrays can be optimized using memcmp.
+	/* Use lowering if it has already been handled by the front-end.  */
+	if (e->lowering != NULL)
+	  {
+	    this->result_ = build_expr (e->lowering);
+	    return;
+	  }
+
+	/* For all other arrays, comparisons can be optimized using memcmp.
 	   This will inline EQ expressions as:
 		e1.length == e2.length && memcmp(e1.ptr, e2.ptr, size) == 0;
 	    Or when generating a NE expression:
 		e1.length != e2.length || memcmp(e1.ptr, e2.ptr, size) != 0;  */
-	if ((t1elem->isintegral () || t1elem->ty == TY::Tvoid
-	     || (t1elem->ty == TY::Tstruct
-		 && !t1elem->isTypeStruct ()->sym->xeq))
-	    && t1elem->ty == t2elem->ty)
+	tree t1 = d_array_convert (e->e1);
+	tree t2 = d_array_convert (e->e2);
+	tree result;
+
+	/* Make temporaries to prevent multiple evaluations.  */
+	tree t1saved = d_save_expr (t1);
+	tree t2saved = d_save_expr (t2);
+
+	/* Length of arrays, for comparisons done before calling memcmp.  */
+	tree t1len = d_array_length (t1saved);
+	tree t2len = d_array_length (t2saved);
+
+	/* Reference to array data.  */
+	tree t1ptr = d_array_ptr (t1saved);
+	tree t2ptr = d_array_ptr (t2saved);
+
+	/* Compare arrays using memcmp if possible, otherwise for structs,
+	   each field is compared inline.  */
+	if (t1elem->ty != TY::Tstruct
+	    || identity_compare_p (t1elem->isTypeStruct ()->sym))
 	  {
-	    tree t1 = d_array_convert (e->e1);
-	    tree t2 = d_array_convert (e->e2);
-	    tree result;
+	    tree size =
+	      size_mult_expr (t1len, size_int (dmd::size (t1elem)));
 
-	    /* Make temporaries to prevent multiple evaluations.  */
-	    tree t1saved = d_save_expr (t1);
-	    tree t2saved = d_save_expr (t2);
-
-	    /* Length of arrays, for comparisons done before calling memcmp.  */
-	    tree t1len = d_array_length (t1saved);
-	    tree t2len = d_array_length (t2saved);
-
-	    /* Reference to array data.  */
-	    tree t1ptr = d_array_ptr (t1saved);
-	    tree t2ptr = d_array_ptr (t2saved);
-
-	    /* Compare arrays using memcmp if possible, otherwise for structs,
-	       each field is compared inline.  */
-	    if (t1elem->ty != TY::Tstruct
-		|| identity_compare_p (t1elem->isTypeStruct ()->sym))
-	      {
-		tree size = size_mult_expr (t1len, size_int (t1elem->size ()));
-
-		result = build_memcmp_call (t1ptr, t2ptr, size);
-		result = build_boolop (code, result, integer_zero_node);
-	      }
-	    else
-	      {
-		StructDeclaration *sd = t1elem->isTypeStruct ()->sym;
-
-		result = build_array_struct_comparison (code, sd, t1len,
-							t1ptr, t2ptr);
-	      }
-
-	    /* Check array length first before passing to memcmp.
-	       For equality expressions, this becomes:
-		    (e1.length == 0 || memcmp);
-	       Otherwise for inequality:
-		    (e1.length != 0 && memcmp);  */
-	    tree tsizecmp = build_boolop (code, t1len, size_zero_node);
-	    if (e->op == EXP::equal)
-	      result = build_boolop (TRUTH_ORIF_EXPR, tsizecmp, result);
-	    else
-	      result = build_boolop (TRUTH_ANDIF_EXPR, tsizecmp, result);
-
-	    /* Finally, check if lengths of both arrays match if dynamic.
-	       The frontend should have already guaranteed that static arrays
-	       have same size.  */
-	    if (tb1->ty == TY::Tsarray && tb2->ty == TY::Tsarray)
-	      gcc_assert (tb1->size () == tb2->size ());
-	    else
-	      {
-		tree tlencmp = build_boolop (code, t1len, t2len);
-		if (e->op == EXP::equal)
-		  result = build_boolop (TRUTH_ANDIF_EXPR, tlencmp, result);
-		else
-		  result = build_boolop (TRUTH_ORIF_EXPR, tlencmp, result);
-	      }
-
-	    /* Ensure left-to-right order of evaluation.  */
-	    if (TREE_SIDE_EFFECTS (t2))
-	      result = compound_expr (t2saved, result);
-
-	    if (TREE_SIDE_EFFECTS (t1))
-	      result = compound_expr (t1saved, result);
-
-	    this->result_ = result;
+	    result = build_memcmp_call (t1ptr, t2ptr, size);
+	    result = build_boolop (code, result, integer_zero_node);
 	  }
 	else
 	  {
-	    /* Use _adEq2() to compare each element.  */
-	    Type *t1array = dmd::arrayOf (t1elem);
-	    tree result = build_libcall (LIBCALL_ADEQ2, e->type, 3,
-					 d_array_convert (e->e1),
-					 d_array_convert (e->e2),
-					 build_typeinfo (e, t1array));
+	    StructDeclaration *sd = t1elem->isTypeStruct ()->sym;
 
-	    if (e->op == EXP::notEqual)
-	      result = build1 (TRUTH_NOT_EXPR, build_ctype (e->type), result);
-
-	    this->result_ = result;
+	    result = build_array_struct_comparison (code, sd, t1len,
+						    t1ptr, t2ptr);
 	  }
+
+	/* Check array length first before passing to memcmp.
+	   For equality expressions, this becomes:
+	   (e1.length == 0 || memcmp);
+	   Otherwise for inequality:
+	   (e1.length != 0 && memcmp);  */
+	tree tsizecmp = build_boolop (code, t1len, size_zero_node);
+	if (e->op == EXP::equal)
+	  result = build_boolop (TRUTH_ORIF_EXPR, tsizecmp, result);
+	else
+	  result = build_boolop (TRUTH_ANDIF_EXPR, tsizecmp, result);
+
+	/* Finally, check if lengths of both arrays match if dynamic.
+	   The frontend should have already guaranteed that static arrays
+	   have same size.  */
+	if (tb1->ty == TY::Tsarray && tb2->ty == TY::Tsarray)
+	  gcc_assert (dmd::size (tb1) == dmd::size (tb2));
+	else
+	  {
+	    tree tlencmp = build_boolop (code, t1len, t2len);
+	    if (e->op == EXP::equal)
+	      result = build_boolop (TRUTH_ANDIF_EXPR, tlencmp, result);
+	    else
+	      result = build_boolop (TRUTH_ORIF_EXPR, tlencmp, result);
+	  }
+
+	/* Ensure left-to-right order of evaluation.  */
+	if (TREE_SIDE_EFFECTS (t2))
+	  result = compound_expr (t2saved, result);
+
+	if (TREE_SIDE_EFFECTS (t1))
+	  result = compound_expr (t1saved, result);
+
+	this->result_ = result;
       }
     else if (TypeStruct *ts = tb1->isTypeStruct ())
       {
@@ -489,16 +428,9 @@ public:
       }
     else if (tb1->ty == TY::Taarray && tb2->ty == TY::Taarray)
       {
-	/* Use _aaEqual() for associative arrays.  */
-	tree result = build_libcall (LIBCALL_AAEQUAL, e->type, 3,
-				     build_typeinfo (e, tb1),
-				     build_expr (e->e1),
-				     build_expr (e->e2));
-
-	if (e->op == EXP::notEqual)
-	  result = build1 (TRUTH_NOT_EXPR, build_ctype (e->type), result);
-
-	this->result_ = result;
+	/* Call to `_d_aaEqual' for associative arrays has already been handled
+	   by the front-end.  */
+	gcc_unreachable ();
       }
     else
       {
@@ -516,17 +448,10 @@ public:
      exists in an associative array.  The result is a pointer to the
      element, or null if false.  */
 
-  void visit (InExp *e) final override
+  void visit (InExp *) final override
   {
-    Type *tb2 = e->e2->type->toBasetype ();
-    Type *tkey = tb2->isTypeAArray ()->index->toBasetype ();
-    tree key = convert_expr (build_expr (e->e1), e->e1->type, tkey);
-
-    /* Build a call to _aaInX().  */
-    this->result_ = build_libcall (LIBCALL_AAINX, e->type, 3,
-				   build_expr (e->e2),
-				   build_typeinfo (e, tkey),
-				   build_address (key));
+    /* Call to `_d_aaIn' has already been handled by the front-end.  */
+    gcc_unreachable ();
   }
 
   /* Build a relational expression.  The result type is bool.  */
@@ -620,8 +545,8 @@ public:
       {
       case EXP::add:
       case EXP::min:
-	if ((e->e1->type->isreal () && e->e2->type->isimaginary ())
-	    || (e->e1->type->isimaginary () && e->e2->type->isreal ()))
+	if ((dmd::isReal (e->e1->type) && dmd::isImaginary (e->e2->type))
+	    || (dmd::isImaginary (e->e1->type) && dmd::isReal (e->e2->type)))
 	  {
 	    /* If the result is complex, then we can shortcut binary_op.
 	       Frontend should have already validated types and sizes.  */
@@ -631,7 +556,7 @@ public:
 	    if (e->op == EXP::min)
 	      t2 = build1 (NEGATE_EXPR, TREE_TYPE (t2), t2);
 
-	    if (e->e1->type->isreal ())
+	    if (dmd::isReal (e->e1->type))
 	      this->result_ = complex_expr (build_ctype (e->type), t1, t2);
 	    else
 	      this->result_ = complex_expr (build_ctype (e->type), t2, t1);
@@ -661,12 +586,12 @@ public:
 	      }
 	  }
 
-	code = e->e1->type->isintegral ()
+	code = dmd::isIntegral (e->e1->type)
 	  ? TRUNC_DIV_EXPR : RDIV_EXPR;
 	break;
 
       case EXP::mod:
-	code = e->e1->type->isfloating ()
+	code = dmd::isFloating (e->e1->type)
 	  ? FLOAT_MOD_EXPR : TRUNC_MOD_EXPR;
 	break;
 
@@ -750,12 +675,12 @@ public:
 	break;
 
       case EXP::divAssign:
-	code = e->e1->type->isintegral ()
+	code = dmd::isIntegral (e->e1->type)
 	  ? TRUNC_DIV_EXPR : RDIV_EXPR;
 	break;
 
       case EXP::modAssign:
-	code = e->e1->type->isfloating ()
+	code = dmd::isFloating (e->e1->type)
 	  ? FLOAT_MOD_EXPR : TRUNC_MOD_EXPR;
 	break;
 
@@ -859,6 +784,16 @@ public:
       }
   }
 
+  /* Lower a construction expression, or forward to assignment expression.  */
+
+  void visit (ConstructExp *e) final override
+  {
+    if (!e->lowering)
+      return ExprVisitor::visit ((AssignExp *) e);
+
+    this->result_ = build_expr (e->lowering);
+  }
+
   /* Build an assignment expression.  The right operand is implicitly
      converted to the type of the left operand, and assigned to it.  */
 
@@ -892,10 +827,6 @@ public:
 	Type *stype = se->e1->type->toBasetype ();
 	Type *etype = stype->nextOf ()->toBasetype ();
 
-	/* Determine if we need to run postblit or dtor.  */
-	bool postblit = needs_postblit (etype) && lvalue_p (e->e2);
-	bool destructor = needs_dtor (etype);
-
 	if (e->memset == MemorySet::blockAssign)
 	  {
 	    /* Set a range of elements to one value.  */
@@ -907,17 +838,10 @@ public:
 	    tree init = stabilize_expr (&t1);
 	    t1 = d_save_expr (t1);
 
-	    if ((postblit || destructor) && e->op != EXP::blit)
-	      {
-		/* This case should have been rewritten to `_d_arraysetassign`
-		   in the semantic phase.  */
-		gcc_unreachable ();
-	      }
-
 	    if (integer_zerop (t2))
 	      {
 		tree size = size_mult_expr (d_array_length (t1),
-					    size_int (etype->size ()));
+					    size_int (dmd::size (etype)));
 		result = build_memset_call (d_array_ptr (t1), size);
 	      }
 	    else
@@ -932,64 +856,46 @@ public:
 	    /* Perform a memcpy operation.  */
 	    gcc_assert (e->e2->type->ty != TY::Tpointer);
 
-	    if (!postblit && !destructor)
+	    tree t1 = d_save_expr (d_array_convert (e->e1));
+	    tree t2 = d_save_expr (d_array_convert (e->e2));
+
+	    /* References to array data.  */
+	    tree t1ptr = d_array_ptr (t1);
+	    tree t1len = d_array_length (t1);
+	    tree t2ptr = d_array_ptr (t2);
+
+	    /* Generate: memcpy(to, from, size)  */
+	    tree size = size_mult_expr (t1len, size_int (dmd::size (etype)));
+	    tree result = build_memcpy_call (t1ptr, t2ptr, size);
+
+	    /* Insert check that array lengths match and do not overlap.  */
+	    if (array_bounds_check ())
 	      {
-		tree t1 = d_save_expr (d_array_convert (e->e1));
-		tree t2 = d_save_expr (d_array_convert (e->e2));
+		/* tlencmp = (t1len == t2len)  */
+		tree t2len = d_array_length (t2);
+		tree tlencmp = build_boolop (EQ_EXPR, t1len, t2len);
 
-		/* References to array data.  */
-		tree t1ptr = d_array_ptr (t1);
-		tree t1len = d_array_length (t1);
-		tree t2ptr = d_array_ptr (t2);
+		/* toverlap = (t1ptr + size <= t2ptr
+		   || t2ptr + size <= t1ptr)  */
+		tree t1ptrcmp = build_boolop (LE_EXPR,
+					      build_offset (t1ptr, size),
+					      t2ptr);
+		tree t2ptrcmp = build_boolop (LE_EXPR,
+					      build_offset (t2ptr, size),
+					      t1ptr);
+		tree toverlap = build_boolop (TRUTH_ORIF_EXPR, t1ptrcmp,
+					      t2ptrcmp);
 
-		/* Generate: memcpy(to, from, size)  */
-		tree size = size_mult_expr (t1len, size_int (etype->size ()));
-		tree result = build_memcpy_call (t1ptr, t2ptr, size);
+		/* (tlencmp && toverlap) ? memcpy() : _d_arraybounds()  */
+		tree tassert = build_array_bounds_call (e->loc);
+		tree tboundscheck = build_boolop (TRUTH_ANDIF_EXPR,
+						  tlencmp, toverlap);
 
-		/* Insert check that array lengths match and do not overlap.  */
-		if (array_bounds_check ())
-		  {
-		    /* tlencmp = (t1len == t2len)  */
-		    tree t2len = d_array_length (t2);
-		    tree tlencmp = build_boolop (EQ_EXPR, t1len, t2len);
-
-		    /* toverlap = (t1ptr + size <= t2ptr
-				   || t2ptr + size <= t1ptr)  */
-		    tree t1ptrcmp = build_boolop (LE_EXPR,
-						  build_offset (t1ptr, size),
-						  t2ptr);
-		    tree t2ptrcmp = build_boolop (LE_EXPR,
-						  build_offset (t2ptr, size),
-						  t1ptr);
-		    tree toverlap = build_boolop (TRUTH_ORIF_EXPR, t1ptrcmp,
-						  t2ptrcmp);
-
-		    /* (tlencmp && toverlap) ? memcpy() : _d_arraybounds()  */
-		    tree tassert = build_array_bounds_call (e->loc);
-		    tree tboundscheck = build_boolop (TRUTH_ANDIF_EXPR,
-						      tlencmp, toverlap);
-
-		    result = build_condition (void_type_node, tboundscheck,
-					      result, tassert);
-		  }
-
-		this->result_ = compound_expr (result, t1);
+		result = build_condition (void_type_node, tboundscheck,
+					  result, tassert);
 	      }
-	    else if ((postblit || destructor)
-		     && e->op != EXP::blit && e->op != EXP::construct)
-	      {
-		/* Assigning to a non-trivially copyable array has already been
-		   handled by the front-end.  */
-		gcc_unreachable ();
-	      }
-	    else
-	      {
-		/* Generate: _d_arraycopy()  */
-		this->result_ = build_libcall (LIBCALL_ARRAYCOPY, e->type, 3,
-					       size_int (etype->size ()),
-					       d_array_convert (e->e2),
-					       d_array_convert (e->e1));
-	      }
+
+	    this->result_ = compound_expr (result, t1);
 	  }
 
 	return;
@@ -1024,7 +930,6 @@ public:
     if (tb1->ty == TY::Tstruct)
       {
 	tree t1 = build_expr (e->e1);
-	tree t2 = convert_for_assignment (e->e2, e->e1->type, true);
 	StructDeclaration *sd = tb1->isTypeStruct ()->sym;
 
 	/* Look for struct = 0.  */
@@ -1049,25 +954,8 @@ public:
 	else
 	  {
 	    /* Simple struct literal assignment.  */
-	    tree init = NULL_TREE;
-
-	    /* Fill any alignment holes in the struct using memset.  */
-	    if ((e->op == EXP::construct
-		 || (e->e2->op == EXP::structLiteral && e->op == EXP::blit))
-		&& (sd->isUnionDeclaration () || !identity_compare_p (sd)))
-	      {
-		t1 = stabilize_reference (t1);
-		init = build_memset_call (t1);
-	      }
-
-	    /* Elide generating assignment if init is all zeroes.  */
-	    if (init != NULL_TREE && initializer_zerop (t2))
-	      this->result_ = compound_expr (init, t1);
-	    else
-	      {
-		tree result = build_assign (modifycode, t1, t2);
-		this->result_ = compound_expr (init, result);
-	      }
+	    tree t2 = convert_for_assignment (e->e2, e->e1->type, true);
+	    this->result_ = build_assign (modifycode, t1, t2);
 	  }
 
 	return;
@@ -1084,35 +972,18 @@ public:
 	    this->result_ = build_memset_call (build_expr (e->e1));
 	    return;
 	  }
-
-	Type *etype = tb1->nextOf ();
-	gcc_assert (e->e2->type->toBasetype ()->ty == TY::Tsarray);
-
-	/* Determine if we need to run postblit.  */
-	const bool postblit = needs_postblit (etype);
-	const bool destructor = needs_dtor (etype);
-	const bool lvalue = lvalue_p (e->e2);
-
-	/* Optimize static array assignment with array literal.  Even if the
-	   elements in rhs are all rvalues and don't have to call postblits,
-	   this assignment should call dtors on old assigned elements.  */
-	if ((!postblit && !destructor)
-	    || (e->op == EXP::construct && e->e2->op == EXP::arrayLiteral)
-	    || (e->op == EXP::construct && e->e2->op == EXP::call)
-	    || (e->op == EXP::construct && !lvalue && postblit)
-	    || (e->op == EXP::blit || e->e1->type->size () == 0))
+	else
 	  {
+	    /* Optimize static array assignment with array literal.  Even if the
+	       elements in rhs are all rvalues and don't have to call postblits,
+	       this assignment should call dtors on old assigned elements.  */
+	    gcc_assert (e->e2->type->toBasetype ()->ty == TY::Tsarray);
 	    tree t1 = build_expr (e->e1);
 	    tree t2 = convert_for_assignment (e->e2, e->e1->type);
 
 	    this->result_ = build_assign (modifycode, t1, t2);
 	    return;
 	  }
-
-	/* All other kinds of lvalue or rvalue static array assignment.
-	   Array construction has already been handled by the front-end.  */
-	gcc_assert (e->op != EXP::construct);
-	gcc_unreachable ();
       }
 
     /* Simple assignment.  */
@@ -1134,7 +1005,7 @@ public:
   void visit (ThrowExp *e) final override
   {
     tree arg = build_expr_dtor (e->e1);
-    this->result_ = build_libcall (LIBCALL_THROW, Type::tvoid, 1, arg);
+    this->result_ = build_libcall (LIBCALL_THROW, 1, arg);
   }
 
   /* Build a postfix expression.  */
@@ -1168,42 +1039,8 @@ public:
 
     if (tb1->ty == TY::Taarray)
       {
-	/* Get the key for the associative array.  */
-	Type *tkey = tb1->isTypeAArray ()->index->toBasetype ();
-	tree key = convert_expr (build_expr (e->e2), e->e2->type, tkey);
-	libcall_fn libcall;
-	tree tinfo, ptr;
-
-	if (e->modifiable)
-	  {
-	    libcall = LIBCALL_AAGETY;
-	    ptr = build_address (build_expr (e->e1));
-	    tinfo = build_typeinfo (e, dmd::mutableOf (dmd::unSharedOf (tb1)));
-	  }
-	else
-	  {
-	    libcall = LIBCALL_AAGETRVALUEX;
-	    ptr = build_expr (e->e1);
-	    tinfo = build_typeinfo (e, tkey);
-	  }
-
-	/* Index the associative array.  */
-	tree result = build_libcall (libcall, dmd::pointerTo (e->type), 4,
-				     ptr, tinfo,
-				     size_int (tb1->nextOf ()->size ()),
-				     build_address (key));
-
-	if (!e->indexIsInBounds && array_bounds_check ())
-	  {
-	    tree tassert = build_array_bounds_call (e->loc);
-
-	    result = d_save_expr (result);
-	    result = build_condition (TREE_TYPE (result),
-				      d_truthvalue_conversion (result),
-				      result, tassert);
-	  }
-
-	this->result_ = indirect_ref (build_ctype (e->type), result);
+	/* Associative arrays have already been handled by the front-end.  */
+	gcc_unreachable ();
       }
     else
       {
@@ -1385,10 +1222,14 @@ public:
   {
     Type *ebtype = e->e1->type->toBasetype ();
     Type *tbtype = e->to->toBasetype ();
-    tree result = build_expr (e->e1, this->constp_, this->literalp_);
 
-    /* Just evaluate e1 if it has any side effects.  */
-    if (tbtype->ty == TY::Tvoid)
+    /* Use lowering if it has already been handled by the front-end.  */
+    Expression *cast = (e->lowering != NULL) ? e->lowering : e->e1;
+    tree result = build_expr (cast, this->constp_, this->literalp_);
+
+    /* When expression has been rewritten or is a cast to `void', just evaluate
+       the result if it has any side effects.  */
+    if (e->lowering != NULL || tbtype->ty == TY::Tvoid)
       this->result_ = build_nop (build_ctype (tbtype), result);
     else
       this->result_ = convert_for_rvalue (result, ebtype, tbtype);
@@ -1413,7 +1254,7 @@ public:
 	libcall_fn libcall = tb1->isClassHandle ()->isInterfaceDeclaration ()
 	  ? LIBCALL_CALLINTERFACEFINALIZER : LIBCALL_CALLFINALIZER;
 
-	this->result_ = build_libcall (libcall, Type::tvoid, 1, t1);
+	this->result_ = build_libcall (libcall, 1, t1);
 	return;
       }
     else
@@ -1431,14 +1272,8 @@ public:
     /* Check that the array is actually an associative array.  */
     if (e->e1->type->toBasetype ()->ty == TY::Taarray)
       {
-	Type *tb = e->e1->type->toBasetype ();
-	Type *tkey = tb->isTypeAArray ()->index->toBasetype ();
-	tree index = convert_expr (build_expr (e->e2), e->e2->type, tkey);
-
-	this->result_ = build_libcall (LIBCALL_AADELX, Type::tbool, 3,
-				       build_expr (e->e1),
-				       build_typeinfo (e, tkey),
-				       build_address (index));
+	/* Call to `_d_aaDel' has already been handled by the front-end.  */
+	gcc_unreachable ();
       }
     else
       {
@@ -1497,19 +1332,19 @@ public:
   void visit (PtrExp *e) final override
   {
     Type *tnext = NULL;
-    size_t offset;
+    dinteger_t offset;
     tree result;
 
     if (e->e1->op == EXP::add)
       {
 	AddExp *ae = e->e1->isAddExp ();
 	if (ae->e1->op == EXP::address
-	    && ae->e2->isConst () && ae->e2->type->isintegral ())
+	    && ae->e2->isConst () && dmd::isIntegral (ae->e2->type))
 	  {
 	    Expression *ex = ae->e1->isAddrExp ()->e1;
 	    tnext = ex->type->toBasetype ();
 	    result = build_expr (ex);
-	    offset = ae->e2->toUInteger ();
+	    offset = dmd::toUInteger (ae->e2);
 	  }
       }
     else if (e->e1->op == EXP::symbolOffset)
@@ -1566,8 +1401,12 @@ public:
        Taking the address of a struct literal is otherwise illegal.  */
     if (e->e1->op == EXP::structLiteral)
       {
-	StructLiteralExp *sle = e->e1->isStructLiteralExp ()->origin;
-	gcc_assert (sle != NULL);
+	StructLiteralExp *sle = e->e1->isStructLiteralExp ();
+	if (!this->constp_)
+	  {
+	    gcc_assert (sle->origin != NULL);
+	    sle = sle->origin;
+	  }
 
 	/* Build the reference symbol, the decl is built first as the
 	   initializer may have recursive references.  */
@@ -1620,7 +1459,7 @@ public:
 	if (dve->e1->op == EXP::structLiteral)
 	  {
 	    StructLiteralExp *sle = dve->e1->isStructLiteralExp ();
-	    sle->useStaticInit = false;
+	    sle->useStaticInit (false);
 	  }
 
 	FuncDeclaration *fd = dve->var->isFuncDeclaration ();
@@ -1752,7 +1591,7 @@ public:
     if (returnvalue != NULL_TREE)
       exp = compound_expr (exp, returnvalue);
 
-    if (tf->isref ())
+    if (tf->isRef ())
       exp = build_deref (exp);
 
     /* Some library calls are defined to return a generic type.
@@ -1781,7 +1620,7 @@ public:
 
   void visit (DelegateExp *e) final override
   {
-    if (e->func->semanticRun == PASS::semantic3done)
+    if (e->func->semanticRun () == PASS::semantic3done)
       {
 	/* Add the function as nested function if it belongs to this module.
 	   ie: it is a member of this module, or it is a template instance.  */
@@ -1925,8 +1764,7 @@ public:
 		if (!cd->isInterfaceDeclaration () && !cd->isCPPclass ())
 		  {
 		    arg = d_save_expr (arg);
-		    assert_pass = build_libcall (LIBCALL_INVARIANT,
-						 Type::tvoid, 1, arg);
+		    assert_pass = build_libcall (LIBCALL_INVARIANT, 1, arg);
 		  }
 	      }
 	    else if (tb1->ty == TY::Tpointer
@@ -1945,13 +1783,12 @@ public:
     else if (global.params.useAssert == CHECKENABLEon && checkaction_trap_p ())
       {
 	/* Generate: __builtin_trap()  */
-	tree fn = builtin_decl_explicit (BUILT_IN_TRAP);
-	assert_fail = build_call_expr (fn, 0);
+	assert_fail = build_trap_call ();
       }
     else
       {
 	/* Assert contracts are turned off.  */
-	this->result_ = void_node;
+	this->result_ = build_zero_cst (build_ctype (e->type));
 	return;
       }
 
@@ -2032,27 +1869,31 @@ public:
     /* Compile the declaration.  */
     build_lambda_tree (e->fd, e->type->toBasetype ());
 
-    /* If nested, this will be a trampoline.  */
-    if (e->fd->isNested ())
-      {
-	tree func = build_address (get_symbol_decl (e->fd));
-	tree object;
+    tree func = build_address (get_symbol_decl (e->fd));
+    Type *tb = e->type->toBasetype ();
 
-	if (this->constp_)
+    /* If a delegate is expected, the literal will be inferred as a delegate
+       even if it accesses no variables from an enclosing function.  */
+    if (tb->ty == TY::Tdelegate)
+      {
+	/* Static delegate variables have no context pointer.  */
+	if (this->constp_ || !e->fd->isNested ())
 	  {
-	    /* Static delegate variables have no context pointer.  */
-	    object = null_pointer_node;
-	    this->result_ = build_method_call (func, object, e->fd->type);
+	    this->result_ = build_method_call (func, null_pointer_node,
+					       e->fd->type);
 	    TREE_CONSTANT (this->result_) = 1;
 	  }
 	else
 	  {
-	    object = get_frame_for_symbol (e->fd);
+	    gcc_assert (e->fd->isNested ());
+	    tree object = get_frame_for_symbol (e->fd);
 	    this->result_ = build_method_call (func, object, e->fd->type);
 	  }
       }
     else
       {
+	/* The function literal is a function pointer.  */
+	gcc_assert (tb->ty == TY::Tpointer);
 	this->result_ = build_nop (build_ctype (e->type),
 				   build_address (get_symbol_decl (e->fd)));
       }
@@ -2063,8 +1904,7 @@ public:
   void visit (HaltExp *) final override
   {
     /* Should we use trap() or abort()?  */
-    tree ttrap = builtin_decl_explicit (BUILT_IN_TRAP);
-    this->result_ = build_call_expr (ttrap, 0);
+    this->result_ = build_trap_call ();
   }
 
   /* Build a symbol pointer offset expression.  */
@@ -2072,7 +1912,7 @@ public:
   void visit (SymOffExp *e) final override
   {
     /* Build the address and offset of the symbol.  */
-    size_t soffset = e->isSymOffExp ()->offset;
+    dinteger_t soffset = e->isSymOffExp ()->offset;
     tree result = get_decl_tree (e->var);
     TREE_USED (result) = 1;
 
@@ -2172,13 +2012,13 @@ public:
 	      {
 		/* Generate a slice for non-zero initialized aggregates,
 		   otherwise create an empty array.  */
-		gcc_assert (e->type->isConst ()
+		gcc_assert (e->type->nextOf ()->isConst ()
 			    && e->type->nextOf ()->ty == TY::Tvoid);
 
 		tree type = build_ctype (e->type);
 		tree length = size_int (sd->dsym->structsize);
 		tree ptr = (sd->dsym->isStructDeclaration ()
-			    && sd->dsym->type->isZeroInit (e->loc))
+			    && dmd::isZeroInit (sd->dsym->type, e->loc))
 		  ? null_pointer_node : build_address (result);
 
 		this->result_ = d_array_value (type, length, ptr);
@@ -2241,18 +2081,24 @@ public:
 	       storage class, then the instance is allocated on the stack
 	       rather than the heap or using the class specific allocator.  */
 	    tree var = build_local_temp (TREE_TYPE (type));
+	    SET_DECL_ALIGN (var, cd->alignsize * BITS_PER_UNIT);
+	    DECL_USER_ALIGN (var) = 1;
 	    new_call = build_nop (type, build_address (var));
 	    setup_exp = modify_expr (var, aggregate_initializer_decl (cd));
 	  }
-	else if (global.params.ehnogc && e->thrownew)
+	else if (e->placement != NULL)
 	  {
-	    /* Allocating a `@nogc' Exception with `_d_newThrowable' has already
-	       been handled by the front-end.  */
-	    gcc_unreachable ();
+	    /* Generate: placement_expr = typeid(class).init  */
+	    tree placement_expr = build_expr (e->placement);
+	    new_call = build_nop (type, build_address (placement_expr));
+	    tree class_init = build_vconvert (TREE_TYPE (placement_expr),
+					      aggregate_initializer_decl (cd));
+	    setup_exp = modify_expr (placement_expr, class_init);
 	  }
 	else
 	  {
-	    /* Generate: _d_newclass()  */
+	    /* Generate: _d_newclass()
+		     or: _d_newThrowable()  */
 	    new_call = build_expr (e->lowering);
 	  }
 
@@ -2314,19 +2160,29 @@ public:
 	tree new_call;
 
 	/* Cannot new an opaque struct.  */
-	if (sd->size (e->loc) == 0)
+	if (dmd::size (sd, e->loc) == 0)
 	  {
 	    this->result_ = d_convert (build_ctype (e->type),
 				       integer_zero_node);
 	    return;
 	  }
 
-	/* This case should have been rewritten to `_d_newitemT' during the
-	   semantic phase.  */
-	gcc_assert (e->lowering);
+	if (e->placement != NULL)
+	  {
+	    /* Generate: &placement_expr  */
+	    tree placement_expr = build_expr (e->placement);
+	    new_call = build_nop (build_ctype (tb),
+				  build_address (placement_expr));
+	  }
+	else
+	  {
+	    /* This case should have been rewritten to `_d_newitemT' during the
+	       semantic phase.  */
+	    gcc_assert (e->lowering);
 
-	/* Generate: _d_newitemT()  */
-	new_call = build_expr (e->lowering);
+	    /* Generate: _d_newitemT()  */
+	    new_call = build_expr (e->lowering);
+	  }
 
 	if (e->member || !e->arguments)
 	  {
@@ -2391,7 +2247,7 @@ public:
 	/* Allocating memory for a new pointer.  */
 	TypePointer *tpointer = tb->isTypePointer ();
 
-	if (tpointer->next->size () == 0)
+	if (dmd::size (tpointer->next) == 0)
 	  {
 	    /* Pointer element size is unknown.  */
 	    this->result_ = d_convert (build_ctype (e->type),
@@ -2399,12 +2255,22 @@ public:
 	    return;
 	  }
 
-	/* This case should have been rewritten to `_d_newitemT' during the
-	   semantic phase.  */
-	gcc_assert (e->lowering);
+	if (e->placement != NULL)
+	  {
+	    /* Generate: &placement_expr  */
+	    tree placement_expr = build_expr (e->placement);
+	    result = build_nop (build_ctype (tb),
+				build_address (placement_expr));
+	  }
+	else
+	  {
+	    /* This case should have been rewritten to `_d_newitemT' during the
+	       semantic phase.  */
+	    gcc_assert (e->lowering);
 
-	/* Generate: _d_newitemT()  */
-	result = build_expr (e->lowering);
+	    /* Generate: _d_newitemT()  */
+	    result = build_expr (e->lowering);
+	  }
 
 	if (e->arguments && e->arguments->length == 1)
 	  {
@@ -2419,17 +2285,10 @@ public:
       }
     else if (tb->ty == TY::Taarray)
       {
-	/* Allocating memory for a new associative array.  */
-	tree arg = build_typeinfo (e, e->newtype);
-	tree mem = build_libcall (LIBCALL_AANEW, Type::tvoidptr, 1, arg);
-
-	/* Return an associative array pointed to by MEM.  */
-	tree aatype = build_ctype (tb);
-	vec <constructor_elt, va_gc> *ce = NULL;
-	CONSTRUCTOR_APPEND_ELT (ce, TYPE_FIELDS (aatype), mem);
-
-	result = build_nop (build_ctype (e->type),
-			    build_constructor (aatype, ce));
+	/* Allocating memory for a new associative array has already been
+	   handled by the front-end.  */
+	gcc_assert (e->lowering);
+	result = build_expr (e->lowering);
       }
     else
       gcc_unreachable ();
@@ -2502,32 +2361,60 @@ public:
 	    CONSTRUCTOR_APPEND_ELT (elms, size_int (i), value);
 	  }
 
-	tree ctor = build_constructor (type, elms);
+	tree ctor = build_padded_constructor (type, elms);
 	TREE_CONSTANT (ctor) = 1;
 	this->result_ = ctor;
 	return;
       }
     else
       {
-	/* Copy the string contents to a null terminated STRING_CST.  */
 	dinteger_t length = (e->len * e->sz);
-	char *string = XALLOCAVEC (char, length + e->sz);
-	memset (string, 0, length + e->sz);
-	if (length > 0)
-	  memcpy (string, e->string, length);
+	tree value;
+	tree value_type;
 
-	/* String value and type includes the null terminator.  */
-	tree value = build_string (length + e->sz, string);
 	if (e->sz <= 4)
-	  TREE_TYPE (value) = make_array_type (tb->nextOf (), length + 1);
+	  value_type = make_array_type (tb->nextOf (), length + 1);
 	else
 	  {
 	    /* Hexadecimal literal strings with an 8-byte character type are
 	       just an alternative way to store an array of `ulong'.
 	       Treat it as if it were a `uint[]' array instead.  */
 	    dinteger_t resize = e->sz / 4;
-	    TREE_TYPE (value) = make_array_type (Type::tuns32,
-						 (length * resize) + resize);
+	    value_type = make_array_type (Type::tuns32,
+					  (length * resize) + resize);
+	  }
+
+	if (tb->nextOf ()->isMutable ())
+	  {
+	    /* From CTFE, a mutable `char[]' might be initialized with a
+	       StringExp, don't use STRING_CST then.  */
+	    vec <constructor_elt, va_gc> *elms = NULL;
+	    vec_safe_reserve (elms, e->len);
+	    tree etype = TREE_TYPE (value_type);
+
+	    for (size_t i = 0; i < e->len; i++)
+	      {
+		tree value = build_integer_cst (e->getIndex (i), etype);
+		CONSTRUCTOR_APPEND_ELT (elms, size_int (i), value);
+	      }
+
+	    value = build_padded_constructor (value_type, elms);
+	    value = build_artificial_decl (TREE_TYPE (value), value, "A");
+
+	    d_pushdecl (value);
+	    rest_of_decl_compilation (value, 1, 0);
+	  }
+	else
+	  {
+	    /* Copy the string contents to a null terminated STRING_CST.  */
+	    char *string = XALLOCAVEC (char, length + e->sz);
+	    memset (string, 0, length + e->sz);
+	    if (length > 0)
+	      memcpy (string, e->string, length);
+
+	    /* String value and type includes the null terminator.  */
+	    value = build_string (length + e->sz, string);
+	    TREE_TYPE (value) = value_type;
 	  }
 
 	value = build_address (value);
@@ -2572,7 +2459,10 @@ public:
 
     /* Implicitly convert void[n] to ubyte[n].  */
     if (tb->ty == TY::Tsarray && tb->nextOf ()->toBasetype ()->ty == TY::Tvoid)
-      tb = dmd::sarrayOf (Type::tuns8, tb->isTypeSArray ()->dim->toUInteger ());
+      {
+	dinteger_t ndim = dmd::toUInteger (tb->isTypeSArray ()->dim);
+	tb = dmd::sarrayOf (Type::tuns8, ndim);
+      }
 
     gcc_assert (tb->ty == TY::Tarray || tb->ty == TY::Tsarray
 		|| tb->ty == TY::Tpointer);
@@ -2584,8 +2474,10 @@ public:
 	  this->result_ = d_array_value (build_ctype (e->type),
 					 size_int (0), null_pointer_node);
 	else
-	  this->result_ = build_constructor (make_array_type (tb->nextOf (), 0),
-					     NULL);
+	  {
+	    tree arrtype = make_array_type (tb->nextOf (), 0);
+	    this->result_ = build_padded_constructor (arrtype, NULL);
+	  }
 
 	return;
       }
@@ -2626,7 +2518,7 @@ public:
     /* Now return the constructor as the correct type.  For static arrays there
        is nothing else to do.  For dynamic arrays, return a two field struct.
        For pointers, return the address.  */
-    tree ctor = build_constructor (satype, elms);
+    tree ctor = build_padded_constructor (satype, elms);
     tree type = build_ctype (e->type);
 
     /* Nothing else to do for static arrays.  */
@@ -2655,22 +2547,6 @@ public:
 	if (constant_p && initializer_constant_valid_p (ctor, TREE_TYPE (ctor)))
 	  TREE_STATIC (ctor) = 1;
 
-	/* Use memset to fill any alignment holes in the array.  */
-	if (!this->constp_ && !this->literalp_)
-	  {
-	    TypeStruct *ts = etype->baseElemOf ()->isTypeStruct ();
-
-	    if (ts != NULL && (!identity_compare_p (ts->sym)
-			       || ts->sym->isUnionDeclaration ()))
-	      {
-		tree var = build_local_temp (TREE_TYPE (ctor));
-		tree init = build_memset_call (var);
-		/* Evaluate memset() first, then any saved elements.  */
-		saved_elems = compound_expr (init, saved_elems);
-		ctor = compound_expr (modify_expr (var, ctor), var);
-	      }
-	  }
-
 	this->result_ = compound_expr (saved_elems, d_convert (type, ctor));
       }
     else if (e->onstack)
@@ -2678,23 +2554,26 @@ public:
 	/* Array literal for a `scope' dynamic array.  */
 	gcc_assert (tb->ty == TY::Tarray);
 	ctor = force_target_expr (ctor);
-	this->result_ = d_array_value (type, size_int (e->elements->length),
-				       build_address (ctor));
+	ctor = d_array_value (type, size_int (e->elements->length),
+			      build_address (ctor));
+	this->result_ = compound_expr (saved_elems, ctor);
       }
     else
       {
 	/* Allocate space on the memory managed heap.  */
-	tree mem = build_libcall (LIBCALL_ARRAYLITERALTX,
-				  dmd::pointerTo (etype), 2,
-				  build_typeinfo (e, dmd::arrayOf (etype)),
-				  size_int (e->elements->length));
+	gcc_assert (e->lowering);
+	tree mem = build_nop (build_pointer_type (satype),
+			      build_expr (e->lowering));
 	mem = d_save_expr (mem);
 
 	/* Now copy the constructor into memory.  */
 	tree size = size_mult_expr (size_int (e->elements->length),
-				    size_int (tb->nextOf ()->size ()));
+				    size_int (dmd::size (tb->nextOf ())));
 
 	tree result = build_memcpy_call (mem, build_address (ctor), size);
+
+	/* Fill any alignment holes in the array.  */
+	result = compound_expr (result, build_clear_padding_call (mem));
 
 	/* Return the array pointed to by MEM.  */
 	result = compound_expr (result, mem);
@@ -2712,55 +2591,31 @@ public:
 
   void visit (AssocArrayLiteralExp *e) final override
   {
-    if (this->constp_ && e->lowering != NULL)
+    if (this->constp_ && e->loweringCtfe != NULL)
       {
 	/* When an associative array literal gets lowered, it's converted into a
 	   struct literal suitable for static initialization.  */
-	this->result_ = build_expr (e->lowering, this->constp_, true);
-	return ;
-      }
-
-    /* Want the mutable type for typeinfo reference.  */
-    Type *tb = dmd::mutableOf (e->type->toBasetype ());
-
-    /* Handle empty assoc array literals.  */
-    TypeAArray *ta = tb->isTypeAArray ();
-    if (e->keys->length == 0)
-      {
-	this->result_ = build_constructor (build_ctype (ta), NULL);
+	this->result_ = build_expr (e->loweringCtfe, this->constp_, true);
 	return;
       }
 
-    /* Build an expression that assigns all expressions in KEYS
-       to a constructor.  */
-    Type *tkarray = dmd::sarrayOf (ta->index, e->keys->length);
-    tree akeys = build_array_from_exprs (tkarray, e->keys, this->constp_);
-    tree init = stabilize_expr (&akeys);
-
-    /* Do the same with all expressions in VALUES.  */
-    Type *tvarray = dmd::sarrayOf (ta->next, e->values->length);
-    tree avals = build_array_from_exprs (tvarray, e->values, this->constp_);
-    init = compound_expr (init, stabilize_expr (&avals));
+    /* Handle empty assoc array literals.  */
+    if (e->keys->length == 0)
+      {
+	this->result_ = build_padded_constructor (build_ctype (e->type), NULL);
+	return;
+      }
 
     /* Generate: _d_assocarrayliteralTX (ti, keys, vals);  */
-    tree keys = d_array_value (build_ctype (dmd::arrayOf (ta->index)),
-			       size_int (e->keys->length),
-			       build_address (akeys));
-    tree vals = d_array_value (build_ctype (dmd::arrayOf (ta->next)),
-			       size_int (e->values->length),
-			       build_address (avals));
-
-    tree mem = build_libcall (LIBCALL_ASSOCARRAYLITERALTX, Type::tvoidptr, 3,
-			      build_typeinfo (e, ta), keys, vals);
+    gcc_assert (e->lowering);
+    tree mem = build_expr (e->lowering);
 
     /* Return an associative array pointed to by MEM.  */
-    tree aatype = build_ctype (ta);
+    tree type = build_ctype (e->type);
     vec <constructor_elt, va_gc> *ce = NULL;
-    CONSTRUCTOR_APPEND_ELT (ce, TYPE_FIELDS (aatype), mem);
+    CONSTRUCTOR_APPEND_ELT (ce, TYPE_FIELDS (type), mem);
 
-    tree result = build_nop (build_ctype (e->type),
-			     build_constructor (aatype, ce));
-    this->result_ = compound_expr (init, result);
+    this->result_ = build_padded_constructor (type, ce);
   }
 
   /* Build a struct literal.  */
@@ -2770,13 +2625,13 @@ public:
     /* Handle empty struct literals.  */
     if (e->elements == NULL || e->sd->fields.length == 0)
       {
-	this->result_ = build_constructor (build_ctype (e->type), NULL);
+	this->result_ = build_padded_constructor (build_ctype (e->type), NULL);
 	return;
       }
 
     /* Building sinit trees are delayed until after frontend semantic
        processing has complete.  Build the static initializer now.  */
-    if (e->useStaticInit && !this->constp_ && !e->sd->isCsymbol ())
+    if (e->useStaticInit () && !this->constp_ && !e->sd->isCsymbol ())
       {
 	tree init = aggregate_initializer_decl (e->sd);
 
@@ -2786,6 +2641,8 @@ public:
 	    tree var = build_deref (e->sym);
 	    init = compound_expr (modify_expr (var, init), var);
 	  }
+	else if (e->type->isMutable ())
+	  init = force_target_expr (init);
 
 	this->result_ = init;
 	return;
@@ -2821,7 +2678,7 @@ public:
 	    elem = d_save_expr (elem);
 
 	    if (initializer_zerop (elem))
-	      value = build_constructor (build_ctype (ftype), NULL);
+	      value = build_padded_constructor (build_ctype (ftype), NULL);
 	    else
 	      value = build_array_from_val (ftype, elem);
 	  }
@@ -2844,7 +2701,7 @@ public:
 	tree field = get_symbol_decl (e->sd->vthis);
 	tree value = build_vthis (e->sd);
 	CONSTRUCTOR_APPEND_ELT (ve, field, value);
-	gcc_assert (e->useStaticInit == false);
+	gcc_assert (e->useStaticInit () == false);
       }
 
     /* Build a constructor in the correct shape of the aggregate type.  */
@@ -2868,18 +2725,6 @@ public:
 	/* Store the result in a symbol to initialize the literal.  */
 	tree var = build_deref (e->sym);
 	ctor = compound_expr (modify_expr (var, ctor), var);
-      }
-    else if (!this->literalp_)
-      {
-	/* Use memset to fill any alignment holes in the object.  */
-	if (!identity_compare_p (e->sd) || e->sd->isUnionDeclaration ())
-	  {
-	    tree var = build_local_temp (TREE_TYPE (ctor));
-	    tree init = build_memset_call (var);
-	    /* Evaluate memset() first, then any saved element constructors.  */
-	    saved_elems = compound_expr (init, saved_elems);
-	    ctor = compound_expr (modify_expr (var, ctor), var);
-	  }
       }
 
     this->result_ = compound_expr (saved_elems, ctor);
@@ -2920,7 +2765,7 @@ public:
 	if (constant_p)
 	  this->result_ = build_vector_from_ctor (type, elms);
 	else
-	  this->result_ = build_constructor (type, elms);
+	  this->result_ = build_padded_constructor (type, elms);
       }
     else if (e->e1->type->toBasetype ()->ty == TY::Tsarray)
       {
@@ -3060,7 +2905,7 @@ build_return_dtor (Expression *e, Type *type, TypeFunction *tf)
   tree result = build_expr (e);
 
   /* Convert for initializing the DECL_RESULT.  */
-  if (tf->isref ())
+  if (tf->isRef ())
     {
       /* If we are returning a reference, take the address.  */
       result = convert_expr (result, e->type, type);

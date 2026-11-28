@@ -1,5 +1,5 @@
 /* Full and partial redundancy elimination and code hoisting on SSA GIMPLE.
-   Copyright (C) 2001-2024 Free Software Foundation, Inc.
+   Copyright (C) 2001-2026 Free Software Foundation, Inc.
    Contributed by Daniel Berlin <dan@dberlin.org> and Steven Bosscher
    <stevenb@suse.de>
 
@@ -290,7 +290,7 @@ pre_expr_d::equal (const pre_expr_d *e1, const pre_expr_d *e2)
       return vn_nary_op_eq (PRE_EXPR_NARY (e1), PRE_EXPR_NARY (e2));
     case REFERENCE:
       return vn_reference_eq (PRE_EXPR_REFERENCE (e1),
-			      PRE_EXPR_REFERENCE (e2));
+			      PRE_EXPR_REFERENCE (e2), true);
     default:
       gcc_unreachable ();
     }
@@ -452,11 +452,17 @@ get_or_alloc_expr_for_nary (vn_nary_op_t nary, unsigned value_id,
   return result;
 }
 
-/* Given an REFERENCE, get or create a pre_expr to represent it.  */
+/* Given an REFERENCE, get or create a pre_expr to represent it.  Assign
+   VALUE_ID to it or allocate a new value-id if it is zero.  Record
+   LOC as the original location of the expression.  If MOVE_OPERANDS
+   is true then ownership of REFERENCE->operands is transfered, otherwise
+   a copy is made if necessary.  */
 
 static pre_expr
 get_or_alloc_expr_for_reference (vn_reference_t reference,
-				 location_t loc = UNKNOWN_LOCATION)
+				 unsigned value_id,
+				 location_t loc = UNKNOWN_LOCATION,
+				 bool move_operands = false)
 {
   struct pre_expr_d expr;
   pre_expr result;
@@ -467,13 +473,21 @@ get_or_alloc_expr_for_reference (vn_reference_t reference,
   PRE_EXPR_REFERENCE (&expr) = reference;
   result_id = lookup_expression_id (&expr);
   if (result_id != 0)
-    return expression_for_id (result_id);
+    {
+      if (move_operands)
+	reference->operands.release ();
+      return expression_for_id (result_id);
+    }
 
   result = pre_expr_pool.allocate ();
   result->kind = REFERENCE;
   result->loc = loc;
-  result->value_id = reference->value_id;
-  PRE_EXPR_REFERENCE (result) = reference;
+  result->value_id = value_id ? value_id : get_next_value_id ();
+  vn_reference_t ref = XOBNEW (&pre_expr_obstack, struct vn_reference_s);
+  *ref = *reference;
+  if (!move_operands)
+    ref->operands = ref->operands.copy ();
+  PRE_EXPR_REFERENCE (result) = ref;
   alloc_expression_id (result);
   return result;
 }
@@ -802,16 +816,131 @@ bitmap_set_free (bitmap_set_t set)
   bitmap_clear (&set->values);
 }
 
+
+/* Sort pre_expr after their value-id.  */
+
+static int
+expr_cmp (const void *a_, const void *b_, void *)
+{
+  pre_expr a = *(pre_expr const *) a_;
+  pre_expr b = *(pre_expr const *) b_;
+  return a->value_id - b->value_id;
+}
+
+/* Return an expression that is a valid representation to insert for
+   both A and B reaching expressions.  Return NULL if neither works,
+   in this case all expressions of the value will be elided.  */
+
+static pre_expr
+prefer (pre_expr a, pre_expr b)
+{
+  if (a->kind == REFERENCE && b->kind == REFERENCE)
+    {
+      auto refa = PRE_EXPR_REFERENCE (a);
+      auto refb = PRE_EXPR_REFERENCE (b);
+      auto &oprsa = refa->operands;
+      auto &oprsb = refb->operands;
+      pre_expr palias = NULL;
+      if (refa->set == refb->set
+	  && refa->base_set == refb->base_set)
+	;
+      else if ((refb->set == refa->set
+		|| alias_set_subset_of (refb->set, refa->set))
+	       && (refb->base_set == refa->base_set
+		   || alias_set_subset_of (refb->base_set, refa->base_set)))
+	palias = a;
+      else if ((refa->set == refb->set
+		|| alias_set_subset_of (refa->set, refb->set))
+	       && (refa->base_set == refb->base_set
+		   || alias_set_subset_of (refa->base_set, refb->base_set)))
+	palias = b;
+      else
+	/* We have to chose an expression representation that can stand
+	   in for all others - there can be none, in which case we have
+	   to drop this PRE/hoisting opportunity.
+	   ???  Previously we've arranged for alias-set zero being used
+	   as fallback, but we do not really want to allocate a new expression
+	   here unless it proves to be absolutely necessary.  */
+	return NULL;
+      pre_expr p = palias;
+      if (oprsa.length () > 1 && oprsb.length () > 1)
+	{
+	  vn_reference_op_t vroa = &oprsa[oprsa.length () - 2];
+	  vn_reference_op_t vrob = &oprsb[oprsb.length () - 2];
+	  if (vroa->opcode == MEM_REF && vrob->opcode == MEM_REF)
+	    {
+	      /* We have to canonicalize to the more conservative alignment.
+		 gcc.dg/torture/pr65270-?.c.*/
+	      pre_expr palign = NULL;
+	      if (TYPE_ALIGN (vroa->type) < TYPE_ALIGN (vrob->type))
+		palign = a;
+	      else if (TYPE_ALIGN (vroa->type) > TYPE_ALIGN (vrob->type))
+		palign = b;
+	      if (palign)
+		{
+		  if (p && p != palign)
+		    return NULL;
+		  p = palign;
+		}
+	      /* We have to canonicalize to the more conservative (smaller)
+		 innermost object access size.  gcc.dg/torture/pr110799.c.  */
+	      if (TYPE_SIZE (vroa->type) != TYPE_SIZE (vrob->type))
+		{
+		  pre_expr psize = NULL;
+		  if (!TYPE_SIZE (vroa->type))
+		    psize = a;
+		  else if (!TYPE_SIZE (vrob->type))
+		    psize = b;
+		  else if (TREE_CODE (TYPE_SIZE (vroa->type)) == INTEGER_CST
+			   && TREE_CODE (TYPE_SIZE (vrob->type)) == INTEGER_CST)
+		    {
+		      int cmp = tree_int_cst_compare (TYPE_SIZE (vroa->type),
+						      TYPE_SIZE (vrob->type));
+		      if (cmp < 0)
+			psize = a;
+		      else if (cmp > 0)
+			psize = b;
+		    }
+		  /* ???  What about non-constant sizes?  */
+		  if (psize)
+		    {
+		      if (p && p != psize)
+			return NULL;
+		      p = psize;
+		    }
+		}
+	    }
+	}
+      /* Note we cannot leave it undecided because when having
+	 more than two expressions we have to keep doing
+	 pariwise reduction.  */
+      return p ? p : b;
+    }
+  /* Always prefer an non-REFERENCE, avoiding the above mess.  */
+  else if (a->kind == REFERENCE)
+    return b;
+  else if (b->kind == REFERENCE)
+    return a;
+  else if (a->kind == b->kind)
+    ;
+  /* And prefer NAME over anything else.  */
+  else if (b->kind == NAME)
+    return b;
+  else if (a->kind == NAME)
+    return a;
+  return b;
+}
+
 static void
-pre_expr_DFS (pre_expr expr, bitmap_set_t set, bitmap val_visited,
-	      vec<pre_expr> &post);
+pre_expr_DFS (pre_expr expr, bitmap_set_t set, bitmap exclusions,
+	      bitmap val_visited, vec<pre_expr> &post);
 
 /* DFS walk leaders of VAL to their operands with leaders in SET, collecting
    expressions in SET in postorder into POST.  */
 
 static void
-pre_expr_DFS (unsigned val, bitmap_set_t set, bitmap val_visited,
-	      vec<pre_expr> &post)
+pre_expr_DFS (unsigned val, bitmap_set_t set, bitmap exclusions,
+	      bitmap val_visited, vec<pre_expr> &post)
 {
   unsigned int i;
   bitmap_iterator bi;
@@ -822,21 +951,25 @@ pre_expr_DFS (unsigned val, bitmap_set_t set, bitmap val_visited,
   if (!exprset->first->next)
     {
       EXECUTE_IF_SET_IN_BITMAP (exprset, 0, i, bi)
-	if (bitmap_bit_p (&set->expressions, i))
-	  pre_expr_DFS (expression_for_id (i), set, val_visited, post);
+	if (bitmap_bit_p (&set->expressions, i)
+	    && !bitmap_bit_p (exclusions, i))
+	  pre_expr_DFS (expression_for_id (i), set, exclusions,
+			val_visited, post);
       return;
     }
 
   EXECUTE_IF_AND_IN_BITMAP (exprset, &set->expressions, 0, i, bi)
-    pre_expr_DFS (expression_for_id (i), set, val_visited, post);
+    if (!bitmap_bit_p (exclusions, i))
+      pre_expr_DFS (expression_for_id (i), set, exclusions,
+		    val_visited, post);
 }
 
 /* DFS walk EXPR to its operands with leaders in SET, collecting
    expressions in SET in postorder into POST.  */
 
 static void
-pre_expr_DFS (pre_expr expr, bitmap_set_t set, bitmap val_visited,
-	      vec<pre_expr> &post)
+pre_expr_DFS (pre_expr expr, bitmap_set_t set, bitmap exclusions,
+	      bitmap val_visited, vec<pre_expr> &post)
 {
   switch (expr->kind)
     {
@@ -852,7 +985,7 @@ pre_expr_DFS (pre_expr expr, bitmap_set_t set, bitmap val_visited,
 	       recursed already.  Avoid the costly bitmap_find_leader.  */
 	    if (bitmap_bit_p (&set->values, op_val_id)
 		&& bitmap_set_bit (val_visited, op_val_id))
-	      pre_expr_DFS (op_val_id, set, val_visited, post);
+	      pre_expr_DFS (op_val_id, set, exclusions, val_visited, post);
 	  }
 	break;
       }
@@ -874,7 +1007,7 @@ pre_expr_DFS (pre_expr expr, bitmap_set_t set, bitmap val_visited,
 		unsigned op_val_id = VN_INFO (op[n])->value_id;
 		if (bitmap_bit_p (&set->values, op_val_id)
 		    && bitmap_set_bit (val_visited, op_val_id))
-		  pre_expr_DFS (op_val_id, set, val_visited, post);
+		  pre_expr_DFS (op_val_id, set, exclusions, val_visited, post);
 	      }
 	  }
 	break;
@@ -884,23 +1017,71 @@ pre_expr_DFS (pre_expr expr, bitmap_set_t set, bitmap val_visited,
   post.quick_push (expr);
 }
 
-/* Generate an topological-ordered array of bitmap set SET.  */
+/* Generate an topological-ordered array of bitmap set SET.  If FOR_INSERTION
+   is true then perform canonexpr on the set.  */
 
-static vec<pre_expr> 
-sorted_array_from_bitmap_set (bitmap_set_t set)
+static vec<pre_expr>
+sorted_array_from_bitmap_set (bitmap_set_t set, bool for_insertion)
 {
   unsigned int i;
   bitmap_iterator bi;
   vec<pre_expr> result;
 
   /* Pre-allocate enough space for the array.  */
-  result.create (bitmap_count_bits (&set->expressions));
+  unsigned cnt = bitmap_count_bits (&set->expressions);
+  result.create (cnt);
+
+  /* For expressions with the same value from EXPRESSIONS retain only
+     expressions that can be inserted in place of all others.  */
+  auto_bitmap exclusions;
+  bitmap_tree_view (exclusions);
+  if (for_insertion && cnt > 1)
+    {
+      EXECUTE_IF_SET_IN_BITMAP (&set->expressions, 0, i, bi)
+	result.safe_push (expression_for_id (i));
+      result.sort (expr_cmp, NULL);
+      for (unsigned i = 0; i < result.length () - 1; ++i)
+	if (result[i]->value_id == result[i+1]->value_id)
+	  {
+	    if (pre_expr p = prefer (result[i], result[i+1]))
+	      {
+		/* We retain and iterate on exprs[i+1], if we want to
+		   retain exprs[i], swap both.  */
+		if (p == result[i])
+		  std::swap (result[i], result[i+1]);
+		bitmap_set_bit (exclusions, get_expression_id (result[i]));
+	      }
+	    else
+	      {
+		/* If neither works for pairwise chosing a conservative
+		   alternative, drop all REFERENCE expressions for this value.
+		   REFERENCE are always toplevel, so no chain should be
+		   interrupted by pruning them.  */
+		unsigned j, k;
+		for (j = i;; --j)
+		  if (j == 0
+		      || result[j - 1]->value_id != result[i]->value_id)
+		    break;
+		for (k = j;; ++k)
+		  {
+		    if (result[k]->kind == REFERENCE)
+		      bitmap_set_bit (exclusions,
+				      get_expression_id (result[k]));
+		    if (k == result.length () - 1
+			|| result[k + 1]->value_id != result[i]->value_id)
+		      break;
+		  }
+		i = k;
+	      }
+	  }
+      result.truncate (0);
+    }
 
   auto_bitmap val_visited (&grand_bitmap_obstack);
   bitmap_tree_view (val_visited);
   FOR_EACH_VALUE_ID_IN_SET (set, i, bi)
     if (bitmap_set_bit (val_visited, i))
-      pre_expr_DFS (i, set, val_visited, result);
+      pre_expr_DFS (i, set, exclusions, val_visited, result);
 
   return result;
 }
@@ -908,7 +1089,8 @@ sorted_array_from_bitmap_set (bitmap_set_t set)
 /* Subtract all expressions contained in ORIG from DEST.  */
 
 static bitmap_set_t
-bitmap_set_subtract_expressions (bitmap_set_t dest, bitmap_set_t orig)
+bitmap_set_subtract_expressions (bitmap_set_t dest, bitmap_set_t orig,
+				 bool copy_values = false)
 {
   bitmap_set_t result = bitmap_set_new ();
   bitmap_iterator bi;
@@ -917,12 +1099,15 @@ bitmap_set_subtract_expressions (bitmap_set_t dest, bitmap_set_t orig)
   bitmap_and_compl (&result->expressions, &dest->expressions,
 		    &orig->expressions);
 
-  FOR_EACH_EXPR_ID_IN_SET (result, i, bi)
-    {
-      pre_expr expr = expression_for_id (i);
-      unsigned int value_id = get_expr_value_id (expr);
-      bitmap_set_bit (&result->values, value_id);
-    }
+  if (copy_values)
+    bitmap_copy (&result->values, &dest->values);
+  else
+    FOR_EACH_EXPR_ID_IN_SET (result, i, bi)
+      {
+	pre_expr expr = expression_for_id (i);
+	unsigned int value_id = get_expr_value_id (expr);
+	bitmap_set_bit (&result->values, value_id);
+      }
 
   return result;
 }
@@ -1185,41 +1370,6 @@ get_or_alloc_expr_for_constant (tree constant)
   return newexpr;
 }
 
-/* Return the folded version of T if T, when folded, is a gimple
-   min_invariant or an SSA name.  Otherwise, return T.  */
-
-static pre_expr
-fully_constant_expression (pre_expr e)
-{
-  switch (e->kind)
-    {
-    case CONSTANT:
-      return e;
-    case NARY:
-      {
-	vn_nary_op_t nary = PRE_EXPR_NARY (e);
-	tree res = vn_nary_simplify (nary);
-	if (!res)
-	  return e;
-	if (is_gimple_min_invariant (res))
-	  return get_or_alloc_expr_for_constant (res);
-	if (TREE_CODE (res) == SSA_NAME)
-	  return get_or_alloc_expr_for_name (res);
-	return e;
-      }
-    case REFERENCE:
-      {
-	vn_reference_t ref = PRE_EXPR_REFERENCE (e);
-	tree folded;
-	if ((folded = fully_constant_vn_reference_p (ref)))
-	  return get_or_alloc_expr_for_constant (folded);
-	return e;
-      }
-    default:
-      return e;
-    }
-}
-
 /* Translate the VUSE backwards through phi nodes in E->dest, so that
    it has the value it would have in E->src.  Set *SAME_VALID to true
    in case the new vuse doesn't change the value id of the OPERANDS.  */
@@ -1230,7 +1380,7 @@ translate_vuse_through_block (vec<vn_reference_op_s> operands,
 			      tree type, tree vuse, edge e, bool *same_valid)
 {
   basic_block phiblock = e->dest;
-  gimple *phi = SSA_NAME_DEF_STMT (vuse);
+  gimple *def = SSA_NAME_DEF_STMT (vuse);
   ao_ref ref;
 
   if (same_valid)
@@ -1238,9 +1388,9 @@ translate_vuse_through_block (vec<vn_reference_op_s> operands,
 
   /* If value-numbering provided a memory state for this
      that dominates PHIBLOCK we can just use that.  */
-  if (gimple_nop_p (phi)
-      || (gimple_bb (phi) != phiblock
-	  && dominated_by_p (CDI_DOMINATORS, phiblock, gimple_bb (phi))))
+  if (gimple_nop_p (def)
+      || (gimple_bb (def) != phiblock
+	  && dominated_by_p (CDI_DOMINATORS, phiblock, gimple_bb (def))))
     return vuse;
 
   /* We have pruned expressions that are killed in PHIBLOCK via
@@ -1248,7 +1398,7 @@ translate_vuse_through_block (vec<vn_reference_op_s> operands,
      live at the start of the block.  If there is no virtual PHI to translate
      through return the VUSE live at entry.  Otherwise the VUSE to translate
      is the def of the virtual PHI node.  */
-  phi = get_virtual_phi (phiblock);
+  gphi *phi = get_virtual_phi (phiblock);
   if (!phi)
     return BB_LIVE_VOP_ON_EXIT
 	     (get_immediate_dominator (CDI_DOMINATORS, phiblock));
@@ -1356,7 +1506,7 @@ get_representative_for (const pre_expr e, basic_block b = NULL)
 		/* We have to return either a new representative or one
 		   that can be used for expression simplification and thus
 		   is available in B.  */
-		if (! b 
+		if (! b
 		    || gimple_nop_p (def)
 		    || dominated_by_p (CDI_DOMINATORS, b, gimple_bb (def)))
 		  return name;
@@ -1430,7 +1580,7 @@ phi_translate_1 (bitmap_set_t dest,
 		unsigned int op_val_id = VN_INFO (newnary->op[i])->value_id;
 		leader = find_leader_in_sets (op_val_id, set1, set2);
 		result = phi_translate (dest, leader, set1, set2, e);
-		if (result && result != leader)
+		if (result)
 		  /* If op has a leader in the sets we translate make
 		     sure to use the value of the translated expression.
 		     We might need a new representative for that.  */
@@ -1443,57 +1593,55 @@ phi_translate_1 (bitmap_set_t dest,
 	  }
 	if (changed)
 	  {
-	    pre_expr constant;
 	    unsigned int new_val_id;
 
-	    PRE_EXPR_NARY (expr) = newnary;
-	    constant = fully_constant_expression (expr);
-	    PRE_EXPR_NARY (expr) = nary;
-	    if (constant != expr)
+	    /* Try to simplify the new NARY.  */
+	    tree res = vn_nary_simplify (newnary);
+	    if (res)
 	      {
+		if (is_gimple_min_invariant (res))
+		  return get_or_alloc_expr_for_constant (res);
+
 		/* For non-CONSTANTs we have to make sure we can eventually
 		   insert the expression.  Which means we need to have a
 		   leader for it.  */
-		if (constant->kind != CONSTANT)
+		gcc_assert (TREE_CODE (res) == SSA_NAME);
+
+		/* Do not allow simplifications to non-constants over
+		   backedges as this will likely result in a loop PHI node
+		   to be inserted and increased register pressure.
+		   See PR77498 - this avoids doing predcoms work in
+		   a less efficient way.  */
+		if (e->flags & EDGE_DFS_BACK)
+		  ;
+		else
 		  {
-		    /* Do not allow simplifications to non-constants over
-		       backedges as this will likely result in a loop PHI node
-		       to be inserted and increased register pressure.
-		       See PR77498 - this avoids doing predcoms work in
-		       a less efficient way.  */
-		    if (e->flags & EDGE_DFS_BACK)
-		      ;
-		    else
+		    unsigned value_id = VN_INFO (res)->value_id;
+		    /* We want a leader in ANTIC_OUT or AVAIL_OUT here.
+		       dest has what we computed into ANTIC_OUT sofar
+		       so pick from that - since topological sorting
+		       by sorted_array_from_bitmap_set isn't perfect
+		       we may lose some cases here.  */
+		    pre_expr constant = find_leader_in_sets (value_id, dest,
+							     AVAIL_OUT (pred));
+		    if (constant)
 		      {
-			unsigned value_id = get_expr_value_id (constant);
-			/* We want a leader in ANTIC_OUT or AVAIL_OUT here.
-			   dest has what we computed into ANTIC_OUT sofar
-			   so pick from that - since topological sorting
-			   by sorted_array_from_bitmap_set isn't perfect
-			   we may lose some cases here.  */
-			constant = find_leader_in_sets (value_id, dest,
-							AVAIL_OUT (pred));
-			if (constant)
+			if (dump_file && (dump_flags & TDF_DETAILS))
 			  {
-			    if (dump_file && (dump_flags & TDF_DETAILS))
-			      {
-				fprintf (dump_file, "simplifying ");
-				print_pre_expr (dump_file, expr);
-				fprintf (dump_file, " translated %d -> %d to ",
-					 phiblock->index, pred->index);
-				PRE_EXPR_NARY (expr) = newnary;
-				print_pre_expr (dump_file, expr);
-				PRE_EXPR_NARY (expr) = nary;
-				fprintf (dump_file, " to ");
-				print_pre_expr (dump_file, constant);
-				fprintf (dump_file, "\n");
-			      }
-			    return constant;
+			    fprintf (dump_file, "simplifying ");
+			    print_pre_expr (dump_file, expr);
+			    fprintf (dump_file, " translated %d -> %d to ",
+				     phiblock->index, pred->index);
+			    PRE_EXPR_NARY (expr) = newnary;
+			    print_pre_expr (dump_file, expr);
+			    PRE_EXPR_NARY (expr) = nary;
+			    fprintf (dump_file, " to ");
+			    print_pre_expr (dump_file, constant);
+			    fprintf (dump_file, "\n");
 			  }
+			return constant;
 		      }
 		  }
-		else
-		  return constant;
 	      }
 
 	    tree result = vn_nary_op_lookup_pieces (newnary->length,
@@ -1553,7 +1701,7 @@ phi_translate_1 (bitmap_set_t dest,
 		op_val_id = VN_INFO (op[n])->value_id;
 		leader = find_leader_in_sets (op_val_id, set1, set2);
 		opresult = phi_translate (dest, leader, set1, set2, e);
-		if (opresult && opresult != leader)
+		if (opresult)
 		  {
 		    tree name = get_representative_for (opresult);
 		    changed |= name != op[n];
@@ -1622,8 +1770,6 @@ phi_translate_1 (bitmap_set_t dest,
 						      newoperands.exists ()
 						      ? newoperands : operands,
 						      &newref, VN_WALK);
-	    if (result)
-	      newoperands.release ();
 
 	    /* We can always insert constants, so if we have a partial
 	       redundant constant load of another type try to translate it
@@ -1638,7 +1784,10 @@ phi_translate_1 (bitmap_set_t dest,
 		      tem = NULL_TREE;
 		  }
 		if (tem)
-		  return get_or_alloc_expr_for_constant (tem);
+		  {
+		    newoperands.release ();
+		    return get_or_alloc_expr_for_constant (tem);
+		  }
 	      }
 
 	    /* If we'd have to convert things we would need to validate
@@ -1647,7 +1796,10 @@ phi_translate_1 (bitmap_set_t dest,
 	       type in the VN tables either, as that would assert.  */
 	    if (result
 		&& !useless_type_conversion_p (ref->type, TREE_TYPE (result)))
-	      return NULL;
+	      {
+		newoperands.release ();
+		return NULL;
+	      }
 	    else if (!result && newref
 		     && !useless_type_conversion_p (ref->type, newref->type))
 	      {
@@ -1656,24 +1808,32 @@ phi_translate_1 (bitmap_set_t dest,
 	      }
 
 	    if (newref)
-	      new_val_id = newref->value_id;
+	      {
+		new_val_id = newref->value_id;
+		newvuse = newref->vuse;
+	      }
 	    else
 	      {
 		if (changed || !same_valid)
-		  new_val_id = get_next_value_id ();
+		  new_val_id = 0;
 		else
 		  new_val_id = ref->value_id;
-		if (!newoperands.exists ())
-		  newoperands = operands.copy ();
-		newref = vn_reference_insert_pieces (newvuse, ref->set,
-						     ref->base_set,
-						     ref->offset, ref->max_size,
-						     ref->type, newoperands,
-						     result, new_val_id);
-		newoperands = vNULL;
 	      }
-	    expr = get_or_alloc_expr_for_reference (newref, expr_loc);
-	    add_to_value (new_val_id, expr);
+	    newref = XALLOCAVAR (struct vn_reference_s,
+				 sizeof (vn_reference_s));
+	    memcpy (newref, ref, sizeof (vn_reference_s));
+	    newref->next = NULL;
+	    newref->value_id = new_val_id;
+	    newref->vuse = newvuse;
+	    newref->operands
+	      = newoperands.exists () ? newoperands : operands.copy ();
+	    newoperands = vNULL;
+	    newref->type = ref->type;
+	    newref->result = result;
+	    newref->hashcode = vn_reference_compute_hash (newref);
+	    expr = get_or_alloc_expr_for_reference (newref, new_val_id,
+						    expr_loc, true);
+	    add_to_value (get_expr_value_id (expr), expr);
 	  }
 	newoperands.release ();
 	return expr;
@@ -1979,23 +2139,39 @@ valid_in_sets (bitmap_set_t set1, bitmap_set_t set2, pre_expr expr)
 static void
 clean (bitmap_set_t set1, bitmap_set_t set2 = NULL)
 {
-  vec<pre_expr> exprs = sorted_array_from_bitmap_set (set1);
-  pre_expr expr;
-  int i;
+  vec<pre_expr> exprs = sorted_array_from_bitmap_set (set1, false);
+  bool changed;
 
-  FOR_EACH_VEC_ELT (exprs, i, expr)
+  do
     {
-      if (!valid_in_sets (set1, set2, expr))
+      unsigned j = 0;
+      changed = false;
+      for (unsigned i = 0; i < exprs.length (); ++i)
 	{
-	  unsigned int val  = get_expr_value_id (expr);
-	  bitmap_clear_bit (&set1->expressions, get_expression_id (expr));
-	  /* We are entered with possibly multiple expressions for a value
-	     so before removing a value from the set see if there's an
-	     expression for it left.  */
-	  if (! bitmap_find_leader (set1, val))
-	    bitmap_clear_bit (&set1->values, val);
+	  pre_expr expr = exprs[i];
+	  if (!valid_in_sets (set1, set2, expr))
+	    {
+	      unsigned int val = get_expr_value_id (expr);
+	      bitmap_clear_bit (&set1->expressions, get_expression_id (expr));
+	      /* We are entered with possibly multiple expressions for a value
+		 so before removing a value from the set see if there's an
+		 expression for it left.  */
+	      if (! bitmap_find_leader (set1, val))
+		{
+		  bitmap_clear_bit (&set1->values, val);
+		  changed = true;
+		}
+	    }
+	  else
+	    {
+	      exprs[j] = expr;
+	      ++j;
+	    }
 	}
+      exprs.truncate (j);
     }
+  /* As the value graph can have cycles we have to iterate here.  */
+  while (changed);
   exprs.release ();
 
   if (flag_checking)
@@ -2008,10 +2184,11 @@ clean (bitmap_set_t set1, bitmap_set_t set2 = NULL)
 }
 
 /* Clean the set of expressions that are no longer valid in SET because
-   they are clobbered in BLOCK or because they trap and may not be executed.  */
+   they are clobbered in BLOCK or because they trap and may not be executed.
+   When CLEAN_TRAPS is true remove all possibly trapping expressions.  */
 
 static void
-prune_clobbered_mems (bitmap_set_t set, basic_block block)
+prune_clobbered_mems (bitmap_set_t set, basic_block block, bool clean_traps)
 {
   bitmap_iterator bi;
   unsigned i;
@@ -2049,7 +2226,7 @@ prune_clobbered_mems (bitmap_set_t set, basic_block block)
 	     a possible exit point.
 	     ???  This is overly conservative if we translate AVAIL_OUT
 	     as the available expression might be after the exit point.  */
-	  if (BB_MAY_NOTRETURN (block)
+	  if ((BB_MAY_NOTRETURN (block) || clean_traps)
 	      && vn_reference_may_trap (ref))
 	    to_remove = i;
 	}
@@ -2060,7 +2237,7 @@ prune_clobbered_mems (bitmap_set_t set, basic_block block)
 	     a possible exit point.
 	     ???  This is overly conservative if we translate AVAIL_OUT
 	     as the available expression might be after the exit point.  */
-	  if (BB_MAY_NOTRETURN (block)
+	  if ((BB_MAY_NOTRETURN (block) || clean_traps)
 	      && vn_nary_may_trap (nary))
 	    to_remove = i;
 	}
@@ -2081,8 +2258,12 @@ prune_clobbered_mems (bitmap_set_t set, basic_block block)
      the bitmap_find_leader way to see if there's still an expression
      for it.  For some ratio of to be removed values and number of
      values/expressions in the set this might be faster than rebuilding
-     the value-set.  */
-  if (any_removed)
+     the value-set.
+     Note when there's a MAX solution on one edge (clean_traps) do not
+     prune values as we need to consider the resulting expression set MAX
+     as well.  This avoids a later growing ANTIC_IN value-set during
+     iteration, when the explicitly represented expression set grows. */
+  if (any_removed && !clean_traps)
     {
       bitmap_clear (&set->values);
       FOR_EACH_EXPR_ID_IN_SET (set, i, bi)
@@ -2114,6 +2295,8 @@ compute_antic_aux (basic_block block, bool block_has_abnormal_pred_edge)
 
   bool was_visited = BB_VISITED (block);
   bool changed = ! BB_VISITED (block);
+  bool any_max_on_edge = false;
+
   BB_VISITED (block) = 1;
   old = ANTIC_OUT = S = NULL;
 
@@ -2157,7 +2340,8 @@ compute_antic_aux (basic_block block, bool block_has_abnormal_pred_edge)
 	      /* Unvisited successors get their ANTIC_IN replaced by the
 		 maximal set to arrive at a maximum ANTIC_IN solution.
 		 We can ignore them in the intersection operation and thus
-		 need not explicitely represent that maximum solution.  */
+		 need not explicitly represent that maximum solution.  */
+	      any_max_on_edge = true;
 	      if (dump_file && (dump_flags & TDF_DETAILS))
 		fprintf (dump_file, "ANTIC_IN is MAX on %d->%d\n",
 			 e->src->index, e->dest->index);
@@ -2223,10 +2407,15 @@ compute_antic_aux (basic_block block, bool block_has_abnormal_pred_edge)
 
   /* Prune expressions that are clobbered in block and thus become
      invalid if translated from ANTIC_OUT to ANTIC_IN.  */
-  prune_clobbered_mems (ANTIC_OUT, block);
+  prune_clobbered_mems (ANTIC_OUT, block, any_max_on_edge);
 
-  /* Generate ANTIC_OUT - TMP_GEN.  */
-  S = bitmap_set_subtract_expressions (ANTIC_OUT, TMP_GEN (block));
+  /* Generate ANTIC_OUT - TMP_GEN.  Note when there's a MAX solution
+     on one edge do not prune values as we need to consider the resulting
+     expression set MAX as well.  This avoids a later growing ANTIC_IN
+     value-set during iteration, when the explicitly represented
+     expression set grows.  */
+  S = bitmap_set_subtract_expressions (ANTIC_OUT, TMP_GEN (block),
+				       any_max_on_edge);
 
   /* Start ANTIC_IN with EXP_GEN - TMP_GEN.  */
   ANTIC_IN (block) = bitmap_set_subtract_expressions (EXP_GEN (block),
@@ -2240,9 +2429,6 @@ compute_antic_aux (basic_block block, bool block_has_abnormal_pred_edge)
   /* clean (ANTIC_IN (block)) is defered to after the iteration converged
      because it can cause non-convergence, see for example PR81181.  */
 
-  /* Intersect ANTIC_IN with the old ANTIC_IN.  This is required until
-     we properly represent the maximum expression set, thus not prune
-     values without expressions during the iteration.  */
   if (was_visited
       && bitmap_and_into (&ANTIC_IN (block)->values, &old->values))
     {
@@ -2396,7 +2582,7 @@ compute_partial_antic_aux (basic_block block,
 
   /* Prune expressions that are clobbered in block and thus become
      invalid if translated from PA_OUT to PA_IN.  */
-  prune_clobbered_mems (PA_OUT, block);
+  prune_clobbered_mems (PA_OUT, block, false);
 
   /* PA_IN starts with PA_OUT - TMP_GEN.
      Then we subtract things from ANTIC_IN.  */
@@ -2618,7 +2804,7 @@ create_component_ref_by_pieces_1 (basic_block block, vn_reference_t ref,
 							stmts);
 	if (!genop0)
 	  return NULL_TREE;
-	return fold_build1 (currop->opcode, currop->type, genop0);
+	return build1 (currop->opcode, currop->type, genop0);
       }
 
     case WITH_SIZE_EXPR:
@@ -2630,7 +2816,7 @@ create_component_ref_by_pieces_1 (basic_block block, vn_reference_t ref,
 	tree genop1 = find_or_generate_expression (block, currop->op0, stmts);
 	if (!genop1)
 	  return NULL_TREE;
-	return fold_build2 (currop->opcode, currop->type, genop0, genop1);
+	return build2 (currop->opcode, currop->type, genop0, genop1);
       }
 
     case BIT_FIELD_REF:
@@ -2643,7 +2829,7 @@ create_component_ref_by_pieces_1 (basic_block block, vn_reference_t ref,
 	tree op2 = currop->op1;
 	tree t = build3 (BIT_FIELD_REF, currop->type, genop0, op1, op2);
 	REF_REVERSE_STORAGE_ORDER (t) = currop->reverse;
-	return fold (t);
+	return t;
       }
 
       /* For array ref vn_reference_op's, operand 1 of the array ref
@@ -2721,7 +2907,7 @@ create_component_ref_by_pieces_1 (basic_block block, vn_reference_t ref,
 	    if (!genop2)
 	      return NULL_TREE;
 	  }
-	return fold_build3 (COMPONENT_REF, TREE_TYPE (op1), op0, op1, genop2);
+	return build3 (COMPONENT_REF, TREE_TYPE (op1), op0, op1, genop2);
       }
 
     case SSA_NAME:
@@ -2791,7 +2977,12 @@ find_or_generate_expression (basic_block block, tree op, gimple_seq *stmts)
   if (leader)
     {
       if (leader->kind == NAME)
-	return PRE_EXPR_NAME (leader);
+	{
+	  tree name = PRE_EXPR_NAME (leader);
+	  if (SSA_NAME_OCCURS_IN_ABNORMAL_PHI (name))
+	    return NULL_TREE;
+	  return name;
+	}
       else if (leader->kind == CONSTANT)
 	return PRE_EXPR_CONSTANT (leader);
 
@@ -2806,16 +2997,17 @@ find_or_generate_expression (basic_block block, tree op, gimple_seq *stmts)
   bitmap exprset = value_expressions[lookfor];
   bitmap_iterator bi;
   unsigned int i;
-  EXECUTE_IF_SET_IN_BITMAP (exprset, 0, i, bi)
-    {
-      pre_expr temp = expression_for_id (i);
-      /* We cannot insert random REFERENCE expressions at arbitrary
-	 places.  We can insert NARYs which eventually re-materializes
-	 its operand values.  */
-      if (temp->kind == NARY)
-	return create_expression_by_pieces (block, temp, stmts,
-					    TREE_TYPE (op));
-    }
+  if (exprset)
+    EXECUTE_IF_SET_IN_BITMAP (exprset, 0, i, bi)
+      {
+	pre_expr temp = expression_for_id (i);
+	/* We cannot insert random REFERENCE expressions at arbitrary
+	   places.  We can insert NARYs which eventually re-materializes
+	   its operand values.  */
+	if (temp->kind == NARY)
+	  return create_expression_by_pieces (block, temp, stmts,
+					      TREE_TYPE (op));
+      }
 
   /* Defer.  */
   return NULL_TREE;
@@ -2862,7 +3054,7 @@ create_expression_by_pieces (basic_block block, pre_expr expr,
 	return folded;
       break;
     case CONSTANT:
-      { 
+      {
 	folded = PRE_EXPR_CONSTANT (expr);
 	tree tem = fold_convert (exprtype, folded);
 	if (is_gimple_min_invariant (tem))
@@ -3251,7 +3443,7 @@ insert_into_preds_of_block (basic_block block, unsigned int exprnum,
 	  >= TYPE_PRECISION (TREE_TYPE (expr->u.nary->op[0])))
       && SSA_NAME_RANGE_INFO (expr->u.nary->op[0]))
     {
-      value_range r;
+      int_range_max r;
       if (get_range_query (cfun)->range_of_expr (r, expr->u.nary->op[0])
 	  && !r.undefined_p ()
 	  && !r.varying_p ()
@@ -3599,8 +3791,8 @@ do_pre_partial_partial_insertion (basic_block block, basic_block dom,
 						  get_expression_id (expr),
 						  avail))
 		    new_stuff = true;
-		}	   
-	    } 
+		}
+	    }
 	}
     }
 
@@ -3711,7 +3903,7 @@ do_hoist_insertion (basic_block block)
   hoistable_set.expressions = ANTIC_OUT->expressions;
 
   /* Now finally construct the topological-ordered expression set.  */
-  vec<pre_expr> exprs = sorted_array_from_bitmap_set (&hoistable_set);
+  vec<pre_expr> exprs = sorted_array_from_bitmap_set (&hoistable_set, true);
 
   /* If there are candidate values for hoisting, insert expressions
      strategically to make the hoistable expressions fully redundant.  */
@@ -3861,14 +4053,15 @@ insert (void)
 	      if (flag_tree_pre && !single_pred_p (block))
 		{
 		  vec<pre_expr> exprs
-		    = sorted_array_from_bitmap_set (ANTIC_IN (block));
+		    = sorted_array_from_bitmap_set (ANTIC_IN (block), true);
 		  /* Sorting is not perfect, iterate locally.  */
 		  while (do_pre_regular_insertion (block, dom, exprs))
 		    ;
 		  exprs.release ();
 		  if (do_partial_partial)
 		    {
-		      exprs = sorted_array_from_bitmap_set (PA_IN (block));
+		      exprs = sorted_array_from_bitmap_set (PA_IN (block),
+							    true);
 		      while (do_pre_partial_partial_insertion (block, dom,
 							       exprs))
 			;
@@ -4106,7 +4299,7 @@ compute_avail (function *fun)
 			|| !vn_reference_may_trap (ref)))
 		  {
 		    result = get_or_alloc_expr_for_reference
-			       (ref, gimple_location (stmt));
+			       (ref, ref->value_id, gimple_location (stmt));
 		    add_to_value (get_expr_value_id (result), result);
 		    bitmap_value_insert_into_set (EXP_GEN (block), result);
 		  }
@@ -4158,6 +4351,11 @@ compute_avail (function *fun)
 		  case VN_REFERENCE:
 		    {
 		      tree rhs1 = gimple_assign_rhs1 (stmt);
+		      /* There is no point in trying to handle aggregates,
+			 even when via punning we might get a value number
+			 corresponding to a register typed load.  */
+		      if (!is_gimple_reg_type (TREE_TYPE (rhs1)))
+			continue;
 		      ao_ref rhs1_ref;
 		      ao_ref_init (&rhs1_ref, rhs1);
 		      alias_set_type set = ao_ref_alias_set (&rhs1_ref);
@@ -4166,24 +4364,54 @@ compute_avail (function *fun)
 		      vec<vn_reference_op_s> operands
 			= vn_reference_operands_for_lookup (rhs1);
 		      vn_reference_t ref;
+
+		      /* We handle &MEM[ptr + 5].b[1].c as
+			 POINTER_PLUS_EXPR.  */
+		      if (operands[0].opcode == ADDR_EXPR
+			  && operands.last ().opcode == SSA_NAME)
+			{
+			  tree ops[2];
+			  if (vn_pp_nary_for_addr (operands, ops))
+			    {
+			      vn_nary_op_t nary;
+			      vn_nary_op_lookup_pieces (2, POINTER_PLUS_EXPR,
+							TREE_TYPE (rhs1), ops,
+							&nary);
+			      operands.release ();
+			      if (nary && !nary->predicated_values)
+				{
+				  unsigned value_id = nary->value_id;
+				  if (value_id_constant_p (value_id))
+				    continue;
+				  result = get_or_alloc_expr_for_nary
+				      (nary, value_id, gimple_location (stmt));
+				  break;
+				}
+			      continue;
+			    }
+			}
+
 		      vn_reference_lookup_pieces (gimple_vuse (stmt), set,
 						  base_set, TREE_TYPE (rhs1),
 						  operands, &ref, VN_WALK);
-		      if (!ref)
+		      /* When there is no value recorded or the value was
+			 recorded for a different type, fail, similar as
+			 how we do during PHI translation.  */
+		      if (!ref
+			  || !useless_type_conversion_p (TREE_TYPE (rhs1),
+							 ref->type))
 			{
 			  operands.release ();
 			  continue;
 			}
+		      operands.release ();
 
 		      /* If the REFERENCE traps and there was a preceding
 		         point in the block that might not return avoid
 			 adding the reference to EXP_GEN.  */
 		      if (BB_MAY_NOTRETURN (block)
-			  && vn_reference_may_trap (ref))
-			{
-			  operands.release ();
-			  continue;
-			}
+			  && gimple_could_trap_p_1 (stmt, true, false))
+			continue;
 
 		      /* If the value of the reference is not invalidated in
 			 this block until it is computed, add the expression
@@ -4207,103 +4435,29 @@ compute_avail (function *fun)
 				= SSA_NAME_DEF_STMT (gimple_vuse (def_stmt));
 			    }
 			  if (!ok)
-			    {
-			      operands.release ();
-			      continue;
-			    }
+			    continue;
 			}
 
-		      /* If the load was value-numbered to another
-			 load make sure we do not use its expression
-			 for insertion if it wouldn't be a valid
-			 replacement.  */
-		      /* At the momemt we have a testcase
-			 for hoist insertion of aligned vs. misaligned
-			 variants in gcc.dg/torture/pr65270-1.c thus
-			 with just alignment to be considered we can
-			 simply replace the expression in the hashtable
-			 with the most conservative one.  */
-		      vn_reference_op_t ref1 = &ref->operands.last ();
-		      while (ref1->opcode != TARGET_MEM_REF
-			     && ref1->opcode != MEM_REF
-			     && ref1 != &ref->operands[0])
-			--ref1;
-		      vn_reference_op_t ref2 = &operands.last ();
-		      while (ref2->opcode != TARGET_MEM_REF
-			     && ref2->opcode != MEM_REF
-			     && ref2 != &operands[0])
-			--ref2;
-		      if ((ref1->opcode == TARGET_MEM_REF
-			   || ref1->opcode == MEM_REF)
-			  && (TYPE_ALIGN (ref1->type)
-			      > TYPE_ALIGN (ref2->type)))
-			ref1->type
-			  = build_aligned_type (ref1->type,
-						TYPE_ALIGN (ref2->type));
-		      /* TBAA behavior is an obvious part so make sure
-		         that the hashtable one covers this as well
-			 by adjusting the ref alias set and its base.  */
-		      if ((ref->set == set
-			   || alias_set_subset_of (set, ref->set))
-			  && (ref->base_set == base_set
-			      || alias_set_subset_of (base_set, ref->base_set)))
-			;
-		      else if (ref1->opcode != ref2->opcode
-			       || (ref1->opcode != MEM_REF
-				   && ref1->opcode != TARGET_MEM_REF))
-			{
-			  /* With mismatching base opcodes or bases
-			     other than MEM_REF or TARGET_MEM_REF we
-			     can't do any easy TBAA adjustment.  */
-			  operands.release ();
-			  continue;
-			}
-		      else if (ref->set == set
-			       || alias_set_subset_of (ref->set, set))
-			{
-			  tree reft = reference_alias_ptr_type (rhs1);
-			  ref->set = set;
-			  ref->base_set = set;
-			  if (ref1->opcode == MEM_REF)
-			    ref1->op0
-			      = wide_int_to_tree (reft,
-						  wi::to_wide (ref1->op0));
-			  else
-			    ref1->op2
-			      = wide_int_to_tree (reft,
-						  wi::to_wide (ref1->op2));
-			}
-		      else
-			{
-			  ref->set = 0;
-			  ref->base_set = 0;
-			  if (ref1->opcode == MEM_REF)
-			    ref1->op0
-			      = wide_int_to_tree (ptr_type_node,
-						  wi::to_wide (ref1->op0));
-			  else
-			    ref1->op2
-			      = wide_int_to_tree (ptr_type_node,
-						  wi::to_wide (ref1->op2));
-			}
-		      /* We also need to make sure that the access path
-			 ends in an access of the same size as otherwise
-			 we might assume an access may not trap while in
-			 fact it might.  That's independent of whether
-			 TBAA is in effect.  */
-		      if (TYPE_SIZE (ref1->type) != TYPE_SIZE (ref2->type)
-			  && (! TYPE_SIZE (ref1->type)
-			      || ! TYPE_SIZE (ref2->type)
-			      || ! operand_equal_p (TYPE_SIZE (ref1->type),
-						    TYPE_SIZE (ref2->type))))
-			{
-			  operands.release ();
-			  continue;
-			}
-		      operands.release ();
+		      /* Record the un-valueized expression for EXP_GEN.  */
+		      copy_reference_ops_from_ref (rhs1, &operands);
+		      vn_reference_t newref
+			= XALLOCAVAR (struct vn_reference_s,
+				      sizeof (vn_reference_s));
+		      memset (newref, 0, sizeof (vn_reference_s));
+		      newref->value_id = ref->value_id;
+		      newref->vuse = ref->vuse;
+		      newref->operands = operands;
+		      newref->type = TREE_TYPE (rhs1);
+		      newref->set = set;
+		      newref->base_set = base_set;
+		      newref->offset = 0;
+		      newref->max_size = -1;
+		      newref->result = ref->result;
+		      newref->hashcode = vn_reference_compute_hash (newref);
 
 		      result = get_or_alloc_expr_for_reference
-				 (ref, gimple_location (stmt));
+				 (newref, newref->value_id,
+				  gimple_location (stmt), true);
 		      break;
 		    }
 
@@ -4396,6 +4550,9 @@ fini_pre ()
 {
   value_expressions.release ();
   constant_value_expressions.release ();
+  for (unsigned i = 1; i < expressions.length (); ++i)
+    if (expressions[i]->kind == REFERENCE)
+      PRE_EXPR_REFERENCE (expressions[i])->operands.release ();
   expressions.release ();
   bitmap_obstack_release (&grand_bitmap_obstack);
   bitmap_set_pool.release ();
